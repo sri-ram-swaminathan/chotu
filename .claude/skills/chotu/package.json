@@ -1,0 +1,21 @@
+{
+  "name": "chotu-skill",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chotu as a Claude skill: deterministic job-search engine (portals, triage, D1, Telegram) driven by Claude.",
+  "type": "module",
+  "scripts": {
+    "chotu": "tsx scripts/chotu.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "tsx": "^4.20.6",
+    "yaml": "^2.9.1",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}

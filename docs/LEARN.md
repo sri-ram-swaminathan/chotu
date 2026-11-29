@@ -1,34 +1,36 @@
-# Learning Chotu: TypeScript, LangGraph, RAG and "built to scale"
+# Learning Chotu: TypeScript, agents as a Claude skill, RAG and "built to scale"
 
-Read the code in this order: each file builds on the previous one, and each starts with a comment explaining *why* it exists.
+Chotu is a **Claude skill** (`.claude/skills/chotu/`). Deterministic work is TypeScript in `engine/`, and
+every judgement call is Claude following a playbook in `references/`. The earlier version (a Cloudflare
+Worker with LangGraph agents and a pool of free LLMs) is in git history before this change, which is a good
+before/after study.
+
+Read the code in this order (paths relative to `.claude/skills/chotu/`). Each file starts with a comment
+explaining *why* it exists.
 
 | # | File | What you learn |
 |---|---|---|
-| 1 | `src/lib/util.ts` | TypeScript basics: functions, types, regex, pure functions |
+| 1 | `engine/lib/util.ts` | TypeScript basics: functions, types, regex, pure functions |
 | 2 | `migrations/0001_init.sql` | Data modelling: every table, every UNIQUE constraint and why |
-| 3 | `src/lib/db.ts` | Talking to SQL safely (bound parameters) |
-| 4 | `src/pipeline/visa.ts` + `test/logic.test.ts` | Deterministic rules + unit tests |
-| 5 | `src/sources/ats.ts` | Calling external APIs, normalizing messy data into one shape |
-| 6 | `src/pipeline/ingest.ts` | The cheap stage of the funnel; batching for platform limits |
-| 7 | `src/llm/provider.ts` | Interfaces, fallback chains, budgets, validating LLM output |
-| 8 | `src/pipeline/score.ts` | Prompt design with evidence + calibration |
-| 9 | `src/agents/emailAgent.ts` | **LangGraph #1**: classification + conditional routing |
-| 10 | `src/agents/companyResearch.ts` | **LangGraph #2**: a real agent loop (the LLM picks tools) |
-| 11 | `src/agents/discovery.ts` | **LangGraph #3**: a linear "reflect → act" pipeline |
-| 12 | `src/pipeline/tasks.ts` + `src/scheduler.ts` | Durable queues, retries, cron |
-| 13 | `src/orchestrator/*` | Business rules as code (2 slots, no double-applying), check-ins, the feedback loop |
-| 14 | `src/index.ts`, `src/api/routes.ts`, `src/telegram/bot.ts` | HTTP, auth, webhooks, two bots |
-| 15 | `src/agents/searchAgent.ts` | **LangGraph #4**: a reusable sub-agent other agents call |
-| 16 | `src/agents/visaAgent.ts` + `src/pipeline/constraints.ts` | Layered checks: cheapest evidence first, one rule set everywhere |
-| 17 | `src/agents/alertAgent.ts` | Latency vs. cost: cheap gates before LLM calls, priority queues |
-| 18 | `src/agents/researchAgent.ts` | **LangGraph #5**: branching graph, deterministic checks between LLM steps |
-| 19 | `src/agents/orchestrator.ts` | **LangGraph #6**: a ReAct tool-calling agent — the "multi-agent" glue |
+| 3 | `engine/lib/d1.ts`, `engine/lib/db.ts` | One small DB interface over two backends (D1 over HTTP, local SQLite); bound parameters |
+| 4 | `engine/pipeline/visa.ts` + `test/logic.test.ts` | Deterministic rules + unit tests |
+| 5 | `engine/sources/ats.ts`, `boards.ts` | Calling external APIs, normalizing messy data into one shape |
+| 6 | `engine/pipeline/ingest.ts` | The cheap stage of the funnel; batching |
+| 7 | `engine/pipeline/score.ts` + `references/scoring.md` | Split a "smart" step into context → judgement → validated apply |
+| 8 | `engine/pipeline/tasks.ts` | Durable queue, retries, and `NeedsClaude`: code tasks that wait for a judgement |
+| 9 | `engine/scheduler.ts` | The heartbeat: everything deterministic, then an agenda for the model |
+| 10 | `engine/claude.ts` | One registry: per task type, its context, its playbook and its effects |
+| 11 | `engine/orchestrator/recommend.ts` | Business rules as code: the model chooses, the code enforces 2 slots, exclusions and the visa gate |
+| 12 | `engine/agents/alertAgent.ts`, `visaAgent.ts` | Layered checks: cheapest evidence first; waiting on judgement without blocking everything |
+| 13 | `engine/orchestrator/resume.ts` | Guardrails on model output (invented numbers are reverted) |
+| 14 | `engine/telegram/bot.ts` | Commands, buttons, polling instead of webhooks |
+| 15 | `SKILL.md`, `references/*.md` | Writing instructions for an agent: procedure, rules, output contract |
 
 ---
 
 ## 1. TypeScript in 10 minutes (with examples from this repo)
 
-TypeScript is JavaScript plus **types**: labels that the compiler (`npm run typecheck`) checks before your code ever runs.
+TypeScript is JavaScript plus **types**: labels that the compiler (`npm run typecheck` in the skill folder) checks before your code ever runs.
 
 ```ts
 // Variables: const (can't reassign) and let (can). Avoid var.
@@ -55,7 +57,7 @@ const res = await fetch(url);
 const data = (await res.json()) as { jobs: RawJob[] };   // `as` = "trust me, it's this shape"
 ```
 
-**zod** fills the gap that `as` leaves open. Types disappear at runtime, so data from outside (LLM output, HTTP bodies, YAML) has to be **validated**:
+**zod** fills the gap that `as` leaves open. Types disappear at runtime, so data from outside (Claude's JSON, HTTP responses, YAML) has to be **validated**:
 ```ts
 const ScoreSchema = z.object({ fit: z.number().min(0).max(10), summary: z.string() });
 type Score = z.infer<typeof ScoreSchema>;      // derive the TS type from the schema: one source of truth
@@ -66,48 +68,36 @@ Other things you'll see: `?.` (optional chaining: `a?.b` is undefined if `a` is)
 
 ---
 
-## 2. LangGraph: the mental model
+## 2. Agents as a skill: who does what
 
-An agent framework answers one question: **what runs next?** LangGraph's answer is an explicit graph.
+The question every agent framework answers is **what runs next, and who decides?** Chotu splits it cleanly:
 
-- **State**: one typed object that flows through the graph (`Annotation.Root({...})`).
-  - Fields with a **reducer** accumulate. `notes` uses `(a, b) => a.concat(b)`, so each node *appends* notes.
-  - Fields without one are simply overwritten.
-- **Nodes**: async functions `(state) => Partial<state>`. They return only the fields they change.
-- **Edges**: `addEdge("a", "b")` always goes a → b.
-- **Conditional edges**: `addConditionalEdges("decide", routerFn, {act: "act", synthesize: "synthesize"})`. The router reads the state and returns the name of the next node.
-- **Cycles**: `act → decide → act → …`. This loop is what makes something an *agent*: the LLM decides when it's done. Always cap it (`MAX_AGENT_STEPS`, `recursionLimit`).
-
-The three graphs show the three common shapes:
+- **Code decides the flow and enforces invariants.** The heartbeat (`scheduler.ts`) always runs the same
+  steps: poll Telegram, fetch sources, triage, run code tasks, run the daily/weekly routines. Hard rules (max 2
+  pending recommendations, no double-applying, a visa block means it's never shown, CV numbers must exist in
+  the source) are plain code, so they hold however the model behaves.
+- **The model makes judgements.** Is this job a fit? What should I search? Which of these 8 candidates
+  today? What does this email mean? Each judgement has a **contract**: `task show` gives the context,
+  `references/<x>.md` gives the procedure and the JSON shape, and `task done` validates the JSON (zod) before
+  anything changes.
+- **Waiting without blocking.** An alert needs a score and maybe a visa verdict. The code task throws
+  `NeedsClaude`, stays queued without using up a retry, and runs again once Claude has submitted that work.
 
 ```
-Email (router):        classify ─┬─► extractJobs ──► END        LLM picks a branch once
-                                 ├─► applicationUpdate ─► END
-                                 └─► …
-
-Research (agent loop): seed ─► decide ⇄ act ─► synthesize ─► contacts ─► outreach ─► END
-                                 LLM picks tools until "enough"
-
-Discovery (pipeline):  reflect ─► search ─► extract ─► END    fixed steps, LLM in each
-
-Orchestrator (ReAct):  think ⇄ act ─► END                      LLM picks a TOOL each step; tools wrap
-                                                               SQL, the research/visa/search agents, trackers
+heartbeat ─► agenda ─► Claude: score / tasks / recs / chat ─► submit JSON ─► code validates + applies ─► Telegram
+     ▲                                                                                                    │
+     └──────────────────────────── every hour (cloud scheduled task) ◄────────────────────────────────────┘
 ```
 
-**Multi-agent, concretely.** "Agents" here are just graphs with a clear job and a function you can call.
-The orchestrator doesn't share memory with the research agent: it calls a tool that queues a
-`research_topic` task, and the research agent reports back to you on its own. Agents communicate through
-**function calls** (search agent, visa agent: fast, inline) or the **task queue** (research: slow, durable).
-That second pattern is why the system survives timeouts and restarts.
+**What changed from LangGraph.** The old graphs (email router, research agent loop, discovery pipeline, ReAct
+chat orchestrator) encoded *how to think* as nodes and edges, because small free models needed that
+scaffolding. A strong model with real web search can follow a written procedure instead. The graph's
+**deterministic** nodes survived as code (contacts lookup, constraint checks, the visa register); its
+**LLM** nodes became playbooks. Compare `git show a9b4233:src/agents/companyResearch.ts` with today's
+`companyResearch.ts` + `references/research-company.md`.
 
-**Tool-calling without provider lock-in.** Native function-calling APIs differ between Gemini, OpenAI and
-Workers AI. The orchestrator asks for a JSON action instead (`{"tool": ..., "args": ...}`), validates it
-with zod, and feeds validation errors back to the model as the observation. Same trick as
-`companyResearch.ts`'s `decide` node, generalised to ~17 tools.
-
-**Design rule used throughout:** LLMs make *judgments* (is this relevant? what should I search?). Code enforces *invariants* (max 2 pending, no double-apply, visa blocked = never shown). `contacts` in the research graph is a plain DB query on purpose: there's no reason to ask an LLM something SQL answers exactly.
-
-What's next to learn: **checkpointers** (persist graph state between runs) and **interrupts** (pause a graph for human approval). Good exercise: make `outreach` interrupt so you approve the draft in Telegram before it's saved. You'd write a small D1-backed checkpointer, since LangGraph.js doesn't ship one for D1.
+**Design rule used throughout:** models make *judgements*; code enforces *invariants*. There's no reason to ask
+a model something SQL answers exactly.
 
 ---
 
@@ -122,7 +112,7 @@ RAG = Retrieve relevant context, then Generate with it. Ask what needs retrievin
 | Job search box | thousands | **SQLite FTS5 / BM25** (`jobs_fts` table) | Real full-text ranking with zero infrastructure |
 | Company notes | per run | **None**: notes go straight into the prompt | Already scoped to one company |
 
-**When embeddings earn their place** (via Cloudflare Vectorize + Workers AI `bge` embeddings):
+**When embeddings earn their place** (e.g. Cloudflare Vectorize, or a local embedding model):
 1. **Semantic dedupe**: the same role worded differently on three sites.
 2. **Semantic ranking**: "MLOps" should match your "deployment pipeline" project even with zero keyword overlap.
 3. **Discovery**: "companies similar to the ones I applied to."
@@ -142,14 +132,13 @@ If hybrid beats keyword by a meaningful margin, add Vectorize. This is how retri
 |---|---|---|
 | **Idempotency** | UNIQUE on `postings.url`, `jobs.dedupe_key`, `emails.message_id`, `tasks.dedupe_key` | Re-running anything is harmless, so retries are safe |
 | **Durable queue + retries with backoff** | `pipeline/tasks.ts` | One failing site or a 429 doesn't break the run; nothing is lost |
-| **Cost-aware funnel** | ingest (free) → keyword rank (free) → LLM (budgeted) | 1,300 postings cost ~0 LLM calls before ranking |
-| **Batching for platform limits** | `ingestJobs` | D1 allows 50 queries per invocation on free: 300 jobs ≈ 10 batched writes, not 900 queries |
-| **Provider pool + quotas** | `llm/provider.ts`, `llm/pool.ts` | Several free providers; each call skips ones that would exceed their RPM/RPD/TPM/TPD (tracked in `llm_calls`) |
-| **Validate all untrusted input** | zod on LLM output, API bodies, profile YAML | Bad data fails loudly at the boundary instead of corrupting state |
+| **Cost-aware funnel** | ingest (free) → keyword rank (free) → Claude (capped per heartbeat) | 1,300 postings cost no model time before ranking |
+| **Batching** | `ingestJobs`, `lib/d1.ts` | Each D1 query is an HTTPS round trip: 300 jobs ≈ 10 batched requests, not 900 |
+| **Validate all untrusted input** | zod on every JSON Claude submits, profile YAML | Bad data fails loudly at the boundary instead of corrupting state |
 | **Append-only event log** | `application_events` | Full history; status is derived, never lost |
-| **Observability** | `runs`, `llm_calls`, `tasks` tables + System tab | You can see what happened, what it cost, what failed |
+| **Observability** | `runs`, `tasks` tables, `doctor` | You can see what happened and what failed |
 | **Schema migrations** | `migrations/` | Database changes are versioned code, not hand edits |
-| **Stateless compute** | the Worker keeps nothing in memory | Cloudflare can run it anywhere, any number of copies |
+| **Stateless compute** | every scheduled run starts from a fresh sandbox | All state lives in D1, so a run can die anywhere and the next one carries on |
 | **Multi-tenant ready (next step)** | — | Add `user_id` to every table and this becomes a product |
 
 ---
@@ -160,5 +149,5 @@ If hybrid beats keyword by a meaningful margin, add Vectorize. This is how retri
 2. Use ignore reasons: if you ignore 3+ jobs for "location: X", suggest adding X to `exclude_regions`.
 3. Add a "follow-up draft" button that writes a follow-up email for applications stuck at `applied` for 7+ days.
 4. Run the BM25-vs-embeddings experiment from §3.
-5. Add a LangGraph interrupt for outreach approval (§2).
+5. Add an approval step for outreach: send the draft with ✅/✏️ buttons and only mark it ready once approved.
 6. Add `user_id` everywhere and support a second user.

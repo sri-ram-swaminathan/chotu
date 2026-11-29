@@ -40,7 +40,9 @@ LLMs and agents can now be that helper for your job search, **24/7**. Every day 
 | 📚 **Keeps you honest** | runs a daily check-in ("did you apply?") and a prep tracker (LeetCode, books, courses) |
 | 💬 **Chats** | ask *"how many applications did I send last week?"* or *"research CV startups in Berlin"* |
 
-It runs on **Cloudflare's free tier** plus **free LLM tiers** (Gemini, Groq, OpenRouter, Workers AI), so it costs nothing to keep running. 💸
+Chotu is a **Claude skill** 🧠. Claude does every judgement call (scoring, research, outreach, CV tailoring, chat) on your
+Claude subscription, and a small TypeScript engine handles the rest: job portals, filters, the database, Telegram.
+A Claude Code **cloud scheduled task** runs it every hour, 24/7, so your laptop can stay closed. No LLM API keys needed. 💸
 
 ## 🗺️ How it works
 
@@ -49,48 +51,41 @@ flowchart LR
     subgraph SRC["📥 Sources"]
         A1["ATS job boards<br/>Greenhouse · Lever · Ashby<br/>Workday · Recruitee · …"]
         A2["Site-wide boards<br/>Arbeitnow · HN Who's Hiring · …"]
-        A3["📧 Job-alert emails<br/>Email Routing / Gmail API"]
+        A3["📧 Job-alert emails<br/>Gmail API"]
         A4["Watched pages<br/>PhD · accelerators · startups"]
     end
 
-    subgraph CF["☁️ Cloudflare Worker · cron every 5 min"]
-        I["Ingest + dedupe"]
-        F{"🛂 Hard filters (code)<br/>visa · location · seniority<br/>dealbreakers · keywords"}
-        S["🧮 LLM scoring<br/>fit × interest + career-ops rubric"]
-        V["🛂 Visa agent<br/>IND register → web evidence"]
-        AL["🚨 Alert agent"]
-        R["🎁 Recommender<br/>2 slots/day · learns from reasons"]
-        RS["🕵️ Research agents<br/>dossier · outreach · proof-of-work idea"]
-        CVT["📄 CV tailoring<br/>master CV → LaTeX/HTML"]
-        O["🧠 Orchestrator<br/>LangGraph chat agent"]
-        SE["🔎 Search agent<br/>Tavily + page reader"]
-        LLM["🔁 LLM pool (quota-aware)<br/>Gemini · Groq · OpenRouter · Workers AI<br/>daily call budget"]
+    subgraph SK["🧠 Claude skill · cloud scheduled task, every hour"]
+        subgraph EN["⚙️ Engine (TypeScript, no LLM)"]
+            I["Ingest + dedupe"]
+            F{"🛂 Hard filters<br/>visa · location · seniority<br/>dealbreakers · keywords"}
+            RULES["Rules: 2 slots/day · visa gate<br/>no double-applying · CV guardrails"]
+            Q["Task queue + agenda"]
+        end
+        subgraph CL["🤖 Claude (playbooks in references/)"]
+            S["🧮 Scoring<br/>fit × interest + career-ops"]
+            V["🛂 Visa evidence"]
+            R["🎁 Picks + pitches"]
+            RS["🕵️ Research · outreach<br/>proof-of-work ideas"]
+            CVT["📄 CV tailoring"]
+            O["💬 Chat · email triage<br/>deadlines · discovery"]
+        end
     end
 
-    DB[("🗄️ D1 database<br/>profile · jobs · applications<br/>recommendations · research · prep")]
+    DB[("🗄️ Cloudflare D1<br/>profile · jobs · applications<br/>recommendations · research · prep")]
 
     subgraph YOU["📱 You"]
         T1["Alert bot<br/>'Fresh posting, apply now?'"]
         T2["Main bot<br/>daily brief · 2 picks · check-in · chat"]
-        W["🖥️ Dashboard + 📅 calendar (.ics)"]
     end
 
-    P["📝 profile/*.yaml<br/>CV · goals · constraints · targets"] -->|npm run sync-profile| DB
-
     A1 & A2 & A3 & A4 --> I --> F
-    F -- dropped --> X["🗑️ discarded, no LLM cost"]
-    F -- passes --> S --> V
-    V -- fresh & Apply+ --> AL --> T1
-    V -- scored --> R --> T2
-    S -- Strong apply --> RS
-    RS --> T2
-    T2 -- "✅ applied / ❌ why not" --> R
-    T2 -- free-text chat --> O
-    O --> RS & CVT & DB
-    RS & O & V --> SE
-    S & R & RS & O & AL --> LLM
-    I & S & R & RS & O <--> DB
-    DB --> W
+    F -- dropped --> X["🗑️ discarded, no model time"]
+    F -- passes --> Q --> S & V & R & RS & CVT & O
+    S & V & R & RS & CVT & O -- validated JSON --> RULES
+    RULES --> T1 & T2
+    T2 -- "✅ applied / ❌ why not · free-text chat" --> Q
+    EN <--> DB
 ```
 
 ### ⏰ A day with Chotu
@@ -99,35 +94,38 @@ flowchart LR
 sequenceDiagram
     autonumber
     participant J as 📥 Job sources
-    participant C as 🧑‍🍳 Chotu (Worker)
-    participant L as 🤖 LLM pool
+    participant E as ⚙️ Engine
+    participant C as 🤖 Claude
     participant U as 📱 You (Telegram)
 
-    loop every 5 minutes, 24/7
-        C->>J: poll ATS boards, read alert emails, watch pages
-        C->>C: dedupe + hard filters (visa, location, seniority)
-        C->>L: score survivors (fit, interest, career-ops band)
+    loop every hour, 24/7
+        E->>U: collect your messages and button taps
+        E->>J: poll due ATS boards, alert emails, watched pages
+        E->>E: dedupe + hard filters (visa, location, seniority)
+        E->>C: agenda: chat, jobs to score, research, emails
+        C->>E: scores, dossiers, answers (validated JSON)
         alt fresh posting, scores Apply or better
-            C->>U: 🚨 "New ML Engineer role at X, posted 20 min ago. Apply now?"
+            E->>U: 🚨 "New ML Engineer role at X. Apply now?"
         end
     end
 
-    Note over C,U: 11:00 local time
-    C->>U: ☀️ Daily brief: prep progress, deadlines, stats
-    C->>U: ✅ Check-in: "Did you apply to yesterday's picks?"
-    U->>C: ✅ Applied / ⏳ Keep / ❌ Not applying, because…
-    C->>L: re-rank candidates using your past reasons
-    C->>U: 🎁 Up to 2 new picks
-    U->>C: 💬 "/log leetcode 3" · "research drone startups in Delft"
+    Note over E,U: 11:00 local time
+    E->>U: ☀️ Daily brief: prep progress, deadlines, stats
+    E->>U: ✅ Check-in: "Did you apply to yesterday's picks?"
+    U->>E: ✅ Applied / ⏳ Keep / ❌ Not applying, because…
+    C->>E: re-rank candidates using your past reasons
+    E->>U: 🎁 Up to 2 new picks
+    U->>E: 💬 "/log leetcode 3" · "research drone startups in Delft"
 ```
 
 ## 🚀 Quick start
 
-1. 🍴 Fork or clone this repo, then run `npm install`.
+1. 🍴 Fork or clone this repo and open it in [Claude Code](https://claude.com/claude-code). The skill lives in `.claude/skills/chotu/`.
 2. 📝 Replace the example profile in `profile/` with your own: `cv.yaml`, `goals.md`, `constraints.yaml`, `targets.yaml`.
-3. 🔑 Get free keys: Gemini, a Telegram bot from @BotFather, and optionally Groq, OpenRouter and Tavily.
-4. ☁️ Create a D1 database and deploy with `npx wrangler deploy`.
-5. 📱 Connect Telegram, send `/start`, and Chotu starts working.
+3. 🔑 Create a free Cloudflare D1 database and a Telegram bot (@BotFather), then put their credentials in `.env` (see `.env.example`).
+4. ⚙️ Run `node .claude/skills/chotu/run.mjs migrate`, then `sync-profile`, then `telegram-setup`.
+5. ⏰ Schedule it: `/schedule` an hourly cloud task with the prompt *"Use the chotu skill: run one heartbeat."*
+6. 📱 Send `/start` to your bot, and Chotu starts working. You can also ask Claude Code directly: *"chotu, what's on my agenda?"*
 
 👉 Full step-by-step guide: **[docs/SETUP.md](docs/SETUP.md)** · How the code works: **[docs/LEARN.md](docs/LEARN.md)**
 
@@ -136,13 +134,13 @@ sequenceDiagram
 This public repo contains **no personal data**. The profile files describe a made-up example person ("Alex Example").
 When you set up your own copy:
 
-- 🙈 **Secrets never go in git.** API keys and tokens go in `.dev.vars` (git-ignored) or `npx wrangler secret put`.
+- 🙈 **Secrets never go in git.** Tokens go in `.env` (git-ignored) locally, and in your cloud environment's variables for the schedule.
 - 🗂️ `profile/contacts.csv` (LinkedIn export) and `profile/writing/*` (your writing samples) are git-ignored.
 - 📄 Your real `cv.yaml`, `goals.md` and `constraints.yaml` contain your name, contact details and visa situation.
   Keep them in a **private** fork, or stop git tracking your local edits with
   `git update-index --skip-worktree profile/cv.yaml profile/goals.md profile/constraints.yaml`.
-- 🌐 `wrangler.jsonc` holds your D1 `database_id` and Worker URL. They aren't secret, but they identify your deployment.
-- 🔒 The dashboard and API need your `API_TOKEN`, and the Telegram bot only answers your own `TELEGRAM_CHAT_ID`.
+- 🗄️ Your real profile lives in your D1 database (uploaded with `sync-profile`), so scheduled runs never need it in the repo.
+- 🔒 The Telegram bot only answers your own `TELEGRAM_CHAT_ID`.
 
 ## 🌐 Make it work for your country
 
@@ -157,10 +155,10 @@ minutes with a coding agent such as Claude Code, Cursor or Codex.
 | 📍 Locations | `profile/constraints.yaml` → `locations` | your target cities and country names |
 | 🗣️ Dealbreakers | `profile/constraints.yaml` → `dealbreaker_phrases` | e.g. `"fließend deutsch"` instead of `"fluent in dutch"` |
 | 🏢 Companies | `profile/targets.yaml` → `companies`, plus the alert sites at the bottom | local startups and their job boards |
-| ⏰ Timezone | `wrangler.jsonc` → `vars.TIMEZONE` and the `crons` | when your 11:00 brief arrives |
-| 🛂 Sponsor register | `src/sources/ind.ts`, `scripts/import-sponsors.mjs` | your country's official list, if it has one (e.g. the UK's register of licensed sponsors) |
-| 🗺️ Country check | `isNetherlandsLocation` in `src/pipeline/visa.ts` | which locations the register applies to |
-| 🤖 Prompts | `src/agents/visaAgent.ts`, `companyResearch.ts`, `discovery.ts` | country-specific visa wording and search queries |
+| ⏰ Timezone | the `TIMEZONE` environment variable | when your 11:00 brief arrives |
+| 🛂 Sponsor register | `.claude/skills/chotu/engine/sources/ind.ts` | your country's official list, if it has one (e.g. the UK's register of licensed sponsors) |
+| 🗺️ Country check | `isNetherlandsLocation` in `engine/pipeline/visa.ts` | which locations the register applies to |
+| 🤖 Playbooks | `.claude/skills/chotu/references/visa.md`, `research-company.md`, `discovery.md` | country-specific visa wording and search queries |
 | 📚 Prep | `profile/prep.yaml` | e.g. swap the Dutch course for a German one |
 
 If your country has no public sponsor register, Chotu still works: the visa agent falls back to web evidence, and
@@ -172,17 +170,17 @@ funded startups are still flagged as worth pitching.
 Adapt Chotu from the Netherlands to <COUNTRY> (main cities: <CITIES>).
 1. Update profile/constraints.yaml (locations, dealbreaker_phrases), profile/targets.yaml
    (replace Dutch companies with ~20 relevant <COUNTRY> companies, verify their ATS slugs),
-   profile/prep.yaml, and TIMEZONE + crons in wrangler.jsonc so the brief arrives at 11:00 local.
+   profile/prep.yaml, and the TIMEZONE environment variable so the brief arrives at 11:00 local.
 2. Find out whether <COUNTRY> publishes an official register of visa-sponsoring employers.
-   If it does, make src/sources/ind.ts and scripts/import-sponsors.mjs import it instead of the
-   IND register. If it doesn't, rely on the web-evidence path in src/agents/visaAgent.ts.
-3. Generalise isNetherlandsLocation in src/pipeline/visa.ts to the new country, and update the
-   Dutch-specific wording in visaAgent.ts, companyResearch.ts and discovery.ts.
+   If it does, make .claude/skills/chotu/engine/sources/ind.ts import it instead of the IND register.
+   If it doesn't, rely on the web-evidence path (engine/agents/visaAgent.ts + references/visa.md).
+3. Generalise isNetherlandsLocation in engine/pipeline/visa.ts to the new country, and update the
+   Dutch-specific wording in engine/agents/visaAgent.ts and references/visa.md, research-company.md, discovery.md.
 4. Keep the existing column names (ind_sponsor etc.) to avoid a migration, run
-   `npm test && npm run typecheck`, and summarise what you changed.
+   `npm test && npm run typecheck` in .claude/skills/chotu, and summarise what you changed.
 ```
 
-Then run `npm run sync-profile` and `npm run sync-sponsors` again, and redeploy with `npx wrangler deploy`. 🚀
+Then run `node .claude/skills/chotu/run.mjs sync-profile` and `… sync-sponsors` again. The next heartbeat picks it up. 🚀
 
 ## 🙏 Credits
 

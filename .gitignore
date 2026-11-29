@@ -1,6 +1,9 @@
 node_modules/
-.wrangler/
 .dev.vars
+# Local test databases (CHOTU_DB)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 .env
 dist/
 *.log

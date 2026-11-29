@@ -170,7 +170,7 @@ companies:
 
 # Site-wide job boards (many companies each), from career-ops' supported boards. Read every fetch_every_hours.
 # Only postings that pass the free filters (location, seniority, no internships, keywords) are stored.
-# Providers: arbeitnow · landingjobs · speedrun · jobicy (+ geo) · startupjobs · hackernews — see src/sources/boards.ts.
+# Providers: arbeitnow · landingjobs · speedrun · jobicy (+ geo) · startupjobs · hackernews — see .claude/skills/chotu/engine/sources/boards.ts.
 boards:
   - { provider: arbeitnow, name: "Arbeitnow (EU/DACH)", pages: 3 }
   - { provider: landingjobs, name: "Landing.jobs (Europe)", pages: 2 }
